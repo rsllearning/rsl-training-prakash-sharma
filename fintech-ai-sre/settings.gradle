@@ -1,0 +1,11 @@
+rootProject.name = 'fintech-ai-sre'
+
+[
+    'payment-gateway',
+    'ledger-settlement',
+    'clearing-switch'
+].each { moduleDir ->
+    if (file(moduleDir).exists()) {
+        include moduleDir
+    }
+}
