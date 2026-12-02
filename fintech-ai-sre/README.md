@@ -6,7 +6,7 @@ Phase 1 payment clearing, double-entry ledger, risk & PCI-DSS compliance, synchr
 
 ## Architecture Overview
 
-Traffic enters through **Nginx** (`:80`), which routes requests directly to the **3 core domain microservices** (`payment-gateway`, `ledger-settlement`, `clearing-switch`) without any separate Spring API Gateway or Eureka Discovery Server.
+Traffic enters through **Nginx** (`:80`), which routes requests directly to the **3 core domain microservices** (`payment-service`, `ledger-service`, `clearing-service`) without any separate Spring API Gateway or Eureka Discovery Server.
 
 The three microservices communicate in **both ways**:
 - **Synchronous REST APIs** (`RestClient`) for real-time validation & reconciliation checks.
@@ -15,18 +15,18 @@ The three microservices communicate in **both ways**:
 ```
 Client ──HTTP──▶ Nginx Edge (:80, X-Correlation-Id, 100 req/s)
                     │
-                    ├──▶ payment-gateway (:8081)
+                    ├──▶ payment-service (:8081)
                     │       │  ▲
-                    │       │  └── Sync REST: GET /api/v1/risk/merchants/{code}
+                    │       │  └── Sync REST: GET /api/v1/merchants/{merchantCode}
                     │       ├── Sync REST: GET /api/v1/ledger/transactions/{id} (on refund)
                     │       └── Outbox ─▶ Kafka (payment.authorized, payment.captured, payment.refunded)
                     │                        │
-                    ├──▶ ledger-settlement (:8082) ◀─┘
+                    ├──▶ ledger-service (:8082) ◀──┘
                     │       ▲  │
                     │       │  └── Outbox ─▶ Kafka (clearing.outbound)
                     │       └── Sync REST: GET /api/v1/settlements/{id}/reconcile
                     │                        │
-                    └──▶ clearing-switch (:8083) ◀─┘
+                    └──▶ clearing-service (:8083) ◀─┘
                             └── Kafka (clearing.dlq) + ISO 20022 pacs.008 / pacs.002 XML
 ```
 
@@ -38,34 +38,33 @@ Client ──HTTP──▶ Nginx Edge (:80, X-Correlation-Id, 100 req/s)
 
 | Module | Default Port | Core Responsibilities | Synchronous Calls Made (`RestClient`) | Kafka Topics |
 | :--- | :--- | :--- | :--- | :--- |
-| **`payment-gateway`** | `8081` | Authorize, capture, refund, Redis `Idempotency-Key` locks, raw PAN guardrail, outbox relay; merged merchant profiles, velocity/limit risk screening, PCI-DSS Luhn log scanner | Calls `ledger-settlement` (`GET /api/v1/ledger/transactions/{id}`) before issuing a refund (`503` if downstream unavailable) | Produces `payment.authorized`, `payment.captured`, `payment.refunded`; consumes `payment.authorized` (`compliance-risk-group`) |
-| **`ledger-settlement`** | `8082` | Double-entry journal engine (`sum(debits) == sum(credits)`), global & per-batch reconciliation, `Tp+0`/`Tp+1` settlement fee calculation | Calls `payment-gateway` (`GET /api/v1/risk/merchants/{merchantId}`) before creating a settlement batch (`422` if missing/blocked, `503` if down) | Consumes `payment.captured` (`ledger-settlement-group`); produces `clearing.outbound` |
-| **`clearing-switch`** | `8083` | ISO 20022 `pacs.008` XML generation, `AM17` (control sum mismatch) & `RR05` (invalid debtor IBAN/name) `pacs.002` rejections, webhook dispatch, DLQ tracking | Calls `ledger-settlement` (`GET /api/v1/settlements/{batchId}/reconcile`) on `clearing.outbound` before creating `pacs.008` XML | Consumes `clearing.outbound` (`clearing-switch-group`) and `clearing.dlq` (`clearing-switch-group-dlq`); produces poison events to `clearing.dlq` |
+| **`payment-service`** | `8081` | Authorize, capture, refund, Redis `Idempotency-Key` locks, raw PAN guardrail, outbox relay; merged merchant profiles, velocity/limit risk screening, PCI-DSS Luhn log scanner | Calls `ledger-service` (`GET /api/v1/ledger/transactions/{id}`) via `LedgerServiceClient` before issuing a refund (`503` if unavailable) | Produces `payment.authorized`, `payment.captured`, `payment.refunded`; consumes `payment.authorized` (`payment-compliance-group`) |
+| **`ledger-service`** | `8082` | Double-entry journal engine (`sum(debits) == sum(credits)` across `CARD_RECEIVABLE`, `MERCHANT_BALANCE`, `PLATFORM_FEE`, `MERCHANT_PAYOUT_DUE`), global & per-batch reconciliation, `Tp+0`/`Tp+1` payouts | Calls `payment-service` (`GET /api/v1/merchants/{merchantCode}`) via `PaymentServiceClient` before creating a settlement batch (`422` if missing/blocked, `503` if down) | Consumes `payment.captured` (`ledger-service-group`); produces `clearing.outbound` |
+| **`clearing-service`** | `8083` | ISO 20022 `pacs.008` XML generation, `AM17` (control sum mismatch) & `RR05` (invalid debtor IBAN/name) `pacs.002` rejections, webhook dispatch, failed clearing tracking | Calls `ledger-service` (`GET /api/v1/settlements/{batchId}/reconcile`) via `LedgerReconciliationClient` before building `pacs.008` XML | Consumes `clearing.outbound` (`clearing-service-group`) and `clearing.dlq` (`clearing-service-group-dlq`); routes poison events to `clearing.dlq` |
 
 ### 2. REST API Endpoints (Routed via Nginx `:80`)
 
 - **Nginx Edge**:
   - `GET /nginx-health` — edge proxy health (`ok`)
-- **Payment Gateway & Compliance (`:8081`)**:
+- **Payment & Compliance (`payment-service :8081`)**:
   - `POST /api/v1/payments/authorize` (requires `Idempotency-Key` header)
   - `POST /api/v1/payments/{id}/capture`
   - `POST /api/v1/payments/{id}/refund`
   - `GET /api/v1/payments/{id}`
-  - `POST /api/v1/risk/screen`
-  - `POST /api/v1/risk/merchants`
-  - `GET /api/v1/risk/merchants/{merchantCode}`
-  - `POST /api/v1/audit/pci-scan` | `GET /api/v1/audit/pci-scan`
-- **Ledger & Settlement (`:8082`)**:
-  - `POST /api/v1/ledger/journal-entries`
+  - `POST /api/v1/merchants` | `GET /api/v1/merchants/{merchantCode}`
+  - `POST /api/v1/compliance/risk-screen`
+  - `POST /api/v1/compliance/pci-scan` | `GET /api/v1/compliance/pci-scan`
+- **Ledger & Settlements (`ledger-service :8082`)**:
+  - `POST /api/v1/ledger/entries`
   - `GET /api/v1/ledger/transactions/{transactionId}`
   - `GET /api/v1/ledger/reconcile`
-  - `POST /api/v1/settlements/batches/run`
+  - `POST /api/v1/settlements/run`
   - `GET /api/v1/settlements/{id}/reconcile`
-- **Clearing Switch (`:8083`)**:
-  - `POST /api/v1/clearing/iso20022/submit`
+- **Bank Clearing (`clearing-service :8083`)**:
+  - `POST /api/v1/clearing/send`
   - `GET /api/v1/clearing/batches/{id}`
-  - `POST /api/v1/webhooks/dispatch`
-  - `GET /api/v1/dlq/messages`
+  - `POST /api/v1/clearing/webhooks`
+  - `GET /api/v1/clearing/failed`
 
 Each service also exposes Spring Actuator endpoints (`/actuator/health`, `/actuator/info`, `/actuator/metrics`, `/actuator/prometheus`, `/actuator/loggers`, `/actuator/env`, `/actuator/threaddump`).
 
@@ -80,7 +79,7 @@ Compose is split into **3 profiles** (`infra`, `target`, `observability`) sharin
 | Container | Image | Host Port(s) | Tuning & Purpose |
 | :--- | :--- | :--- | :--- |
 | **`fintech-postgres`** | `pgvector/pgvector:pg16` | `${POSTGRES_HOST_PORT:-5433}:5432` | `shared_buffers=64MB`, `max_connections=80`. Uses host port `5433` to avoid colliding with a native Windows Postgres on `5432`. Initialized via `infra/postgres/init.sql` (`vector`, `pgcrypto`, schemas `payment`, `ledger`, `clearing`, `compliance`, `rag`, `audit`, read-only role `sre_readonly`). |
-| **`fintech-redis`** | `redis:7.4-alpine` | `6379:6379` | Distributed `Idempotency-Key` locks (`payment-gateway`) and Phase 2 LangGraph checkpoints. |
+| **`fintech-redis`** | `redis:7.4-alpine` | `6379:6379` | Distributed `Idempotency-Key` locks (`payment-service`) and Phase 2 LangGraph checkpoints. |
 | **`fintech-kafka`** | `apache/kafka:3.8.1` | `9092:9092` | Single-node KRaft broker (`KAFKA_HEAP_OPTS="-Xms128m -Xmx256m"`, `KAFKA_LOG_CLEANER_DEDUPE_BUFFER_SIZE=16777216`, 1 partition for internal topics, auto-create topics enabled). |
 | **`fintech-nginx-edge`** | `nginx:1.27-alpine` | `${EDGE_PORT:-80}:80` | Reverse proxy (`infra/nginx/nginx.conf`), injects `X-Correlation-Id` / `X-Request-Id`, `100r/s` (`burst=200`) rate limit, JSON `503` fallback. |
 
@@ -96,7 +95,7 @@ Compose is split into **3 profiles** (`infra`, `target`, `observability`) sharin
 
 ### Profile `target` (All-in-Docker Mode)
 
-Runs `infra` plus containerized builds of `payment-gateway`, `ledger-settlement`, and `clearing-switch` (`-Xms64m -Xmx192m`, `LEDGER_SETTLEMENT_URL=http://ledger-settlement:8082`, `PAYMENT_GATEWAY_URL=http://payment-gateway:8081`).
+Runs `infra` plus containerized builds of `payment-service`, `ledger-service`, and `clearing-service` (`-Xms64m -Xmx192m`, `LEDGER_SERVICE_URL=http://ledger-service:8082`, `PAYMENT_SERVICE_URL=http://payment-service:8081`).
 
 ---
 
@@ -106,15 +105,15 @@ Runs `infra` plus containerized builds of `payment-gateway`, `ledger-settlement`
 - `POSTGRES_DB=fintech`, `POSTGRES_USER=fintech`, `POSTGRES_PASSWORD=fintech_dev_pass`, `POSTGRES_HOST_PORT=5433`
 - `SRE_READONLY_PASSWORD=sre_readonly_pass`
 - `EDGE_PORT=80`
-- Inter-service URL overrides in `application.yaml`: `LEDGER_SETTLEMENT_URL` (default `http://localhost:8082`), `PAYMENT_GATEWAY_URL` (default `http://localhost:8081`).
+- Inter-service URL overrides in `application.yaml`: `LEDGER_SERVICE_URL` (default `http://localhost:8082`), `PAYMENT_SERVICE_URL` (default `http://localhost:8081`).
 
-### Pre-Seeded Merchants (`V2__init_compliance_schema.sql`)
+### Pre-Seeded Merchants (`V2__` & `V3__seed_realistic_merchants.sql`)
 
 | `merchant_code` | Name | `risk_tier` | Daily Limit (minor) | Max Velocity / min | Settlement SLA |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `merch-001` | Apex Retail Payments | `LOW` | `50000000` | `30` | `Tp+1` |
-| `merch-002` | Nova Digital Goods | `MEDIUM` | `10000000` | `15` | `Tp+1` |
-| `merch-high-risk` | CrossBorder Remit Demo | `HIGH` | `5000000` | `5` | `Tp+0` |
+| `zomato` | Zomato Hyperpure Pvt Ltd | `LOW` | `50000000` | `30` | `Tp+1` |
+| `swiggy` | Swiggy Bundl Technologies | `MEDIUM` | `10000000` | `15` | `Tp+1` |
+| `flipkart-intl` | Flipkart CrossBorder Remit | `HIGH` | `5000000` | `5` | `Tp+0` |
 
 ### Prometheus Alert Rules (`infra/prometheus/alerts.yml`)
 - `ServiceDown` (`up{job="fintech-microservices"} == 0` for `30s`)
@@ -132,8 +131,6 @@ Runs `infra` plus containerized builds of `payment-gateway`, `ledger-settlement`
 
 ### Option A: Hybrid Mode (Recommended on Windows / 1 GB WSL2)
 
-Runs Postgres, Redis, Kafka, and Nginx in Docker while running the 3 Spring Boot services natively on Windows (`-Xms64m -Xmx192m` each, writing ECS JSON logs to `logs/*.log`):
-
 ```powershell
 # 1. Ensure .env exists, then start core backing infrastructure + Nginx edge
 if (!(Test-Path .env)) { Copy-Item .env.example .env }
@@ -142,17 +139,14 @@ docker compose --profile infra up -d --wait
 # 2. Build all 3 executable JARs (and run tests)
 .\gradlew.bat clean build --no-daemon
 
-# 3. Launch payment-gateway (:8081), ledger-settlement (:8082), clearing-switch (:8083)
+# 3. Launch payment-service (:8081), ledger-service (:8082), clearing-service (:8083)
 .\start-local.ps1          # add -Wait to keep foregrounded; PIDs saved to logs\pids.json
 
 # 4. Stop local Java services when finished
 .\stop-local.ps1
 ```
 
-> **WSL2 Memory Note (`1 GB` `.wslconfig`)**: Running `--profile infra` (`postgres`, `redis`, `kafka`, `nginx`) uses ~`648 MiB / 898 MiB` WSL2 RAM (`~90 MiB` swap) and keeps latency sub-second. Running all 5 `--profile observability` containers simultaneously under a `1 GB` `.wslconfig` limit exceeds physical RAM and causes swap thrashing/timeouts—increase `.wslconfig` `memory` to `>= 1.5GB–2GB` before adding `--profile observability`:
-> ```powershell
-> docker compose --profile infra --profile observability up -d
-> ```
+> **WSL2 Memory Note (`1 GB` `.wslconfig`)**: Running `--profile infra` (`postgres`, `redis`, `kafka`, `nginx`) uses ~`648 MiB / 898 MiB` WSL2 RAM (`~90 MiB` swap) and keeps latency sub-second. Increase `.wslconfig` `memory` to `>= 1.5GB–2GB` before adding `--profile observability`.
 
 ### Option B: All-in-Docker Mode (Needs `>= 4 GB` WSL2 RAM)
 
@@ -168,63 +162,56 @@ docker compose --profile target --profile observability up -d --build
 
 ### 1. Automated Gradle Unit & Integration Suite
 
-Uses `@SpringBootTest` with H2 (`MODE=PostgreSQL`), Flyway disabled, and Mockito `@MockitoBean` for Redis/Kafka/downstream REST clients:
-
 ```powershell
 .\gradlew.bat clean build --no-daemon
 ```
 
-| Test Class | Tests | Coverage |
+| Service Module | Tests | Coverage |
 | :--- | :--- | :--- |
-| `PaymentGatewayApplicationTests` | `5` | Authorize/capture/refund lifecycle, Redis idempotency replay & conflict (`409`), refund downstream call to `LedgerSettlementClient`, raw PAN guardrail (`400`), merchant risk screening & velocity/daily limits, PCI log scanner & audit report, Kafka `payment.authorized` listener |
-| `LedgerSettlementApplicationTests` | `3` | Double-entry balance enforcement & `422 LEDGER_IMBALANCE` rejection, duplicate transaction `409`, global reconciliation, settlement batch math + `PaymentGatewayClient` verification + `clearing.outbound` outbox, idempotent Kafka `payment.captured` listener |
-| `ClearingSwitchApplicationTests` | `3` | Valid `pacs.008` acceptance + `AM17` / `RR05` `422` rejections, poison `clearing.outbound` routing to `clearing.dlq` + `/api/v1/dlq/messages` + webhook dispatch, `clearing.outbound` -> `LedgerReconciliationClient` sync check -> `pacs.008` XML |
+| `payment-service` | `5` | Authorize/capture/refund lifecycle, Redis idempotency replay & conflict (`409`), refund sync check via `LedgerServiceClient`, raw PAN guardrail (`400`), merchant risk screening & velocity/daily limits, PCI scan/redaction, Kafka `payment.authorized` listener |
+| `ledger-service` | `3` | Double-entry balance (`CARD_RECEIVABLE` / `MERCHANT_BALANCE`) & `422 LEDGER_IMBALANCE`, duplicate transaction `409`, global reconciliation, settlement payout math + `PaymentServiceClient` verification + `clearing.outbound` outbox, idempotent `payment.captured` listener |
+| `clearing-service` | `3` | Valid `pacs.008` acceptance + `AM17` / `RR05` `422` rejections, poison `clearing.outbound` routing to `clearing.dlq` + `/api/v1/clearing/failed` + webhook dispatch, `clearing.outbound` -> `LedgerReconciliationClient` sync check -> `pacs.008` XML |
 
 *(Total: **11 tests** across 3 modules.)*
 
 ### 2. Static Config Validation Checks
 
 ```powershell
-# Validate Nginx reverse-proxy syntax via container
 docker run --rm -v "${PWD}\infra\nginx\nginx.conf:/etc/nginx/nginx.conf:ro" nginx:1.27-alpine nginx -t
-
-# Validate Docker Compose syntax
 docker compose --profile infra --profile observability config -q
 ```
 
 ### 3. Live End-to-End Smoke Test (Through Nginx `:80`)
 
-With `--profile infra` and `.\start-local.ps1` running:
-
 ```powershell
-# 1. Nginx & merchant lookup (payment-gateway :8081)
+# 1. Nginx & Zomato merchant profile (payment-service :8081)
 curl.exe -fsS http://127.0.0.1:80/nginx-health
-curl.exe -fsS http://127.0.0.1:80/api/v1/risk/merchants/merch-001
+curl.exe -fsS http://127.0.0.1:80/api/v1/merchants/zomato
 
-# 2. Authorize -> Capture -> Refund (exercises Redis lock, Kafka outbox -> ledger-settlement, and Sync REST refund verification)
+# 2. Authorize -> Capture -> Refund for Zomato order (12500 paise = ₹125.00)
 $auth = curl.exe -s -X POST http://127.0.0.1:80/api/v1/payments/authorize `
   -H "Content-Type: application/json" -H "Idempotency-Key: smoke-1" `
-  -d '{"merchantId":"merch-001","amountMinor":12500,"currency":"INR","cardToken":"tok_visa_4242"}' | ConvertFrom-Json
+  -d '{"merchantId":"zomato","amountMinor":12500,"currency":"INR","cardToken":"tok_visa_4242"}' | ConvertFrom-Json
 curl.exe -fsS -X POST "http://127.0.0.1:80/api/v1/payments/$($auth.id)/capture"
 Start-Sleep -Seconds 3
 curl.exe -fsS -X POST "http://127.0.0.1:80/api/v1/payments/$($auth.id)/refund" `
   -H "Content-Type: application/json" -d '{"amountMinor":2500}'
 
-# 3. Settlement batch (Sync REST ledger -> payment-gateway -> Kafka clearing.outbound -> Sync REST clearing -> ledger reconcile)
-curl.exe -fsS -X POST http://127.0.0.1:80/api/v1/settlements/batches/run `
+# 3. Settlement payout run (ledger-service -> payment-service -> clearing-outbound -> clearing-service -> reconcile)
+curl.exe -fsS -X POST http://127.0.0.1:80/api/v1/settlements/run `
   -H "Content-Type: application/json" `
-  -d '{"merchantId":"merch-001","currency":"INR","settlementWindow":"Tp+1","grossAmountMinor":50000,"feeBps":150}'
+  -d '{"merchantId":"zomato","currency":"INR","settlementWindow":"Tp+1","grossAmountMinor":12500,"feeBps":150}'
 
 # Unknown merchant rejection check (expects HTTP 422 MERCHANT_NOT_ELIGIBLE)
-curl.exe -i -X POST http://127.0.0.1:80/api/v1/settlements/batches/run `
+curl.exe -i -X POST http://127.0.0.1:80/api/v1/settlements/run `
   -H "Content-Type: application/json" `
-  -d '{"merchantId":"merch-unknown-999","currency":"INR","settlementWindow":"Tp+1","grossAmountMinor":50000}'
+  -d '{"merchantId":"unknown-store","currency":"INR","settlementWindow":"Tp+1","grossAmountMinor":12500}'
 
-# 4. PCI scan, global ledger reconciliation & clearing DLQ check
-curl.exe -fsS -X POST http://127.0.0.1:80/api/v1/audit/pci-scan `
+# 4. PCI scan, global ledger reconciliation & failed clearing records
+curl.exe -fsS -X POST http://127.0.0.1:80/api/v1/compliance/pci-scan `
   -H "Content-Type: application/json" -d '{"source":"smoke","content":"pan=4111-1111-1111-1111"}'
 curl.exe -fsS http://127.0.0.1:80/api/v1/ledger/reconcile
-curl.exe -fsS http://127.0.0.1:80/api/v1/dlq/messages
+curl.exe -fsS http://127.0.0.1:80/api/v1/clearing/failed
 ```
 
 ---
@@ -233,9 +220,9 @@ curl.exe -fsS http://127.0.0.1:80/api/v1/dlq/messages
 
 ```text
 fintech-ai-sre/
-├── payment-gateway/        # Service 1 (:8081) — payments + merged risk/PCI compliance + LedgerSettlementClient
-├── ledger-settlement/      # Service 2 (:8082) — double-entry ledger + settlements + PaymentGatewayClient
-├── clearing-switch/        # Service 3 (:8083) — ISO 20022 XML + webhooks + DLQ + LedgerReconciliationClient
+├── payment-service/        # Service 1 (:8081) — payments + compliance + LedgerServiceClient
+├── ledger-service/         # Service 2 (:8082) — double-entry ledger + settlements + PaymentServiceClient
+├── clearing-service/       # Service 3 (:8083) — ISO 20022 XML + webhooks + DLQ + LedgerReconciliationClient
 ├── infra/
 │   ├── nginx/              # Edge reverse proxy routing & correlation ID config
 │   ├── postgres/           # init.sql (pgvector, schemas, sre_readonly role)
@@ -245,11 +232,10 @@ fintech-ai-sre/
 │   ├── alloy/              # Docker + host logs/*.log collector
 │   └── grafana/            # pre-provisioned datasources & dashboards
 ├── docker-compose.yml      # infra, target, and observability profiles
-├── settings.gradle         # Active modules (payment-gateway, ledger-settlement, clearing-switch)
+├── settings.gradle         # Active modules (payment-service, ledger-service, clearing-service)
 ├── build.gradle            # Java 17 + Spring Boot 4.1.0 + JUnit/Mockito test config
+├── architecture-flow.html  # Interactive HLD diagram & step-by-step sample JSON visualizer
 ├── start-local.ps1         # Launches the 3 JVM services locally on Windows
 ├── stop-local.ps1          # Stops PIDs recorded in logs\pids.json
 └── .env.example            # Default environment variables
 ```
-
-*(Note: Unreferenced legacy folders `api-gateway/`, `compliance-risk/`, and `discovery-server/` remain on disk outside `settings.gradle` and `docker-compose.yml`.)*

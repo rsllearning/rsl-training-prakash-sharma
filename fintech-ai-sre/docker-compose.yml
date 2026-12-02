@@ -82,11 +82,11 @@ services:
   # ─────────────────────────────────────────────────────────────
   # FINTECH MICROSERVICES
   # ─────────────────────────────────────────────────────────────
-  payment-gateway:
+  payment-service:
     build:
       context: .
-      dockerfile: payment-gateway/Dockerfile
-    container_name: fintech-payment-gateway
+      dockerfile: payment-service/Dockerfile
+    container_name: fintech-payment-service
     profiles: ["target"]
     ports:
       - "8081:8081"
@@ -97,7 +97,7 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: 6379
       KAFKA_SERVERS: kafka:29092
-      LEDGER_SETTLEMENT_URL: http://ledger-settlement:8082
+      LEDGER_SERVICE_URL: http://ledger-service:8082
       JAVA_TOOL_OPTIONS: "-Xms64m -Xmx192m"
     depends_on:
       postgres:
@@ -115,11 +115,11 @@ services:
       retries: 24
       start_period: 60s
 
-  ledger-settlement:
+  ledger-service:
     build:
       context: .
-      dockerfile: ledger-settlement/Dockerfile
-    container_name: fintech-ledger-settlement
+      dockerfile: ledger-service/Dockerfile
+    container_name: fintech-ledger-service
     profiles: ["target"]
     ports:
       - "8082:8082"
@@ -128,7 +128,7 @@ services:
       DB_USERNAME: ${POSTGRES_USER:-fintech}
       DB_PASSWORD: ${POSTGRES_PASSWORD:-fintech_dev_pass}
       KAFKA_SERVERS: kafka:29092
-      PAYMENT_GATEWAY_URL: http://payment-gateway:8081
+      PAYMENT_SERVICE_URL: http://payment-service:8081
       JAVA_TOOL_OPTIONS: "-Xms64m -Xmx192m"
     depends_on:
       postgres:
@@ -144,11 +144,11 @@ services:
       retries: 24
       start_period: 60s
 
-  clearing-switch:
+  clearing-service:
     build:
       context: .
-      dockerfile: clearing-switch/Dockerfile
-    container_name: fintech-clearing-switch
+      dockerfile: clearing-service/Dockerfile
+    container_name: fintech-clearing-service
     profiles: ["target"]
     ports:
       - "8083:8083"
@@ -157,7 +157,7 @@ services:
       DB_USERNAME: ${POSTGRES_USER:-fintech}
       DB_PASSWORD: ${POSTGRES_PASSWORD:-fintech_dev_pass}
       KAFKA_SERVERS: kafka:29092
-      LEDGER_SETTLEMENT_URL: http://ledger-settlement:8082
+      LEDGER_SERVICE_URL: http://ledger-service:8082
       JAVA_TOOL_OPTIONS: "-Xms64m -Xmx192m"
     depends_on:
       postgres:

@@ -80,9 +80,9 @@ $started = @()
 
 # Start 3 Core Domain Fintech Microservices
 $services = @(
-    @{ Name = "payment-gateway"; Port = 8081 },
-    @{ Name = "ledger-settlement"; Port = 8082 },
-    @{ Name = "clearing-switch"; Port = 8083 }
+    @{ Name = "payment-service"; Port = 8081 },
+    @{ Name = "ledger-service"; Port = 8082 },
+    @{ Name = "clearing-service"; Port = 8083 }
 )
 
 foreach ($svc in $services) {

@@ -128,7 +128,7 @@
       "gridPos": { "h": 7, "w": 12, "x": 12, "y": 18 },
       "datasource": { "type": "loki", "uid": "loki" },
       "targets": [
-        { "expr": "{service=~\"payment-gateway|ledger-settlement|clearing-switch\"}" }
+        { "expr": "{service=~\"payment-service|ledger-service|clearing-service\"}" }
       ],
       "options": {
         "showTime": true,

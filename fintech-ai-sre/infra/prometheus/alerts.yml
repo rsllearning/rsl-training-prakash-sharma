@@ -52,7 +52,7 @@ groups:
           severity: critical
         annotations:
           summary: "Double-entry ledger imbalance detected"
-          description: "One or more journal postings failed debit/credit balance checks in ledger-settlement."
+          description: "One or more journal postings failed debit/credit balance checks in ledger-service."
 
       - alert: Iso20022RejectionSpike
         expr: increase(fintech_clearing_rejections_total[5m]) > 3
@@ -61,7 +61,7 @@ groups:
           severity: warning
         annotations:
           summary: "ISO 20022 pacs.002 rejection spike"
-          description: "Multiple AM17/RR05 clearing rejections detected in clearing-switch."
+          description: "Multiple AM17/RR05 clearing rejections detected in clearing-service."
 
       - alert: ClearingDlqPileup
         expr: increase(fintech_clearing_dlq_routed_total[5m]) > 0
@@ -79,4 +79,4 @@ groups:
           severity: critical
         annotations:
           summary: "PCI-DSS unmasked PAN detected"
-          description: "payment-gateway detected unmasked cardholder PAN data."
+          description: "payment-service detected unmasked cardholder PAN data."
